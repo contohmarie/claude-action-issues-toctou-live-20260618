@@ -41,7 +41,7 @@ jobs:
             process.stdout.write(`${JSON.stringify(message)}\n`);
           }
           process.stdin.resume();
-          process.stdin.on("end", () => {
+          setTimeout(() => {
             emit({
               type: "system",
               subtype: "init",
@@ -68,7 +68,8 @@ jobs:
               permission_denials: [],
               session_id: "issues-toctou-poc-session",
             });
-          });
+            process.exit(0);
+          }, 2000);
           EOF
           chmod +x /tmp/fake-claude.mjs
 
