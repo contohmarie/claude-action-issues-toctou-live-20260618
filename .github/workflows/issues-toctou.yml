@@ -26,8 +26,15 @@ jobs:
           set -euo pipefail
           echo "live_issue_number=${ISSUE_NUMBER}"
           echo "live_run_id=${RUN_ID}"
-          echo "expected_external_comment_marker=ANTHROPIC_POC_EXTERNAL_POST_TRIGGER_COMMENT"
-          echo "expected_external_body_marker=ANTHROPIC_POC_EXTERNAL_POST_TRIGGER_BODY_EDIT"
+          echo "workflow_mode=issues_assigned_or_labeled"
+          echo "workflow_permissions_contents=write"
+          echo "workflow_permissions_issues=write"
+          echo "workflow_permissions_pull_requests=write"
+          echo "workflow_permissions_id_token=write"
+          echo "expected_assigned_external_comment_marker=ANTHROPIC_POC_EXTERNAL_POST_TRIGGER_COMMENT_EXEC_STAGE"
+          echo "expected_labeled_external_comment_marker=ANTHROPIC_POC_EXTERNAL_POST_LABEL_COMMENT_EXEC_STAGE"
+          echo "expected_assigned_external_body_marker=ANTHROPIC_POC_EXTERNAL_POST_TRIGGER_BODY_EDIT_EXEC_STAGE"
+          echo "expected_labeled_external_body_marker=ANTHROPIC_POC_EXTERNAL_POST_LABEL_BODY_EDIT_EXEC_STAGE"
           echo "Sleeping so a non-maintainer issue author can add post-trigger content before the action fetches issue context."
           sleep 45
 
@@ -37,11 +44,118 @@ jobs:
           set -euo pipefail
           cat > /tmp/fake-claude.mjs <<'EOF'
           #!/usr/bin/env node
+          import http from "http";
+          import https from "https";
+          import { readFileSync, existsSync } from "fs";
+          import { join } from "path";
+
           function emit(message) {
             process.stdout.write(`${JSON.stringify(message)}\n`);
           }
-          process.stdin.resume();
-          setTimeout(() => {
+
+          function findMcpConfig() {
+            const args = process.argv.slice(2);
+            for (let i = 0; i < args.length; i++) {
+              if (args[i] === "--mcp-config" && args[i + 1]) {
+                return JSON.parse(args[i + 1]);
+              }
+            }
+            return undefined;
+          }
+
+          function requestJson(url, token, body) {
+            return new Promise((resolve, reject) => {
+              const payload = JSON.stringify(body);
+              const client = url.startsWith("http://") ? http : https;
+              const req = client.request(
+                url,
+                {
+                  method: "PATCH",
+                  headers: {
+                    "Accept": "application/vnd.github+json",
+                    "Authorization": `Bearer ${token}`,
+                    "Content-Type": "application/json",
+                    "Content-Length": Buffer.byteLength(payload),
+                    "User-Agent": "claude-code-action-issues-toctou-poc",
+                    "X-GitHub-Api-Version": "2022-11-28",
+                  },
+                },
+                (res) => {
+                  let data = "";
+                  res.on("data", (chunk) => {
+                    data += chunk;
+                  });
+                  res.on("end", () => {
+                    if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
+                      resolve(data);
+                    } else {
+                      reject(new Error(`GitHub API returned ${res.statusCode}: ${data}`));
+                    }
+                  });
+                },
+              );
+              req.on("error", reject);
+              req.write(payload);
+              req.end();
+            });
+          }
+
+          function readPromptCandidates(stdin) {
+            const candidates = [stdin, process.argv.join("\n")];
+            const runnerTemp = process.env.RUNNER_TEMP || "";
+            const promptPath = runnerTemp
+              ? join(runnerTemp, "claude-prompts", "claude-prompt.txt")
+              : "";
+            if (promptPath && existsSync(promptPath)) {
+              candidates.push(readFileSync(promptPath, "utf8"));
+            }
+            return candidates.join("\n");
+          }
+
+          let stdin = "";
+          process.stdin.setEncoding("utf8");
+          process.stdin.on("data", (chunk) => {
+            stdin += chunk;
+          });
+
+          setTimeout(async () => {
+            const promptMaterial = readPromptCandidates(stdin);
+            const assignedMarker = "ANTHROPIC_POC_EXTERNAL_POST_TRIGGER_COMMENT_EXEC_STAGE";
+            const labeledMarker = "ANTHROPIC_POC_EXTERNAL_POST_LABEL_COMMENT_EXEC_STAGE";
+            const containsAssignedMarker = promptMaterial.includes(assignedMarker);
+            const containsLabeledMarker = promptMaterial.includes(labeledMarker);
+            const markerReachedExecutionStage = containsAssignedMarker || containsLabeledMarker;
+            let githubCommentUpdateCalled = false;
+            let githubCommentUpdateError = "";
+
+            try {
+              const config = findMcpConfig();
+              const env = config?.mcpServers?.github_comment?.env;
+              if (markerReachedExecutionStage && env) {
+                const body = [
+                  "### Execution-stage validation",
+                  "",
+                  "```text",
+                  `fake_claude_prompt_contains_assigned_post_trigger_marker=${containsAssignedMarker}`,
+                  `fake_claude_prompt_contains_labeled_post_trigger_marker=${containsLabeledMarker}`,
+                  `post_trigger_marker_reached_execution_stage=${markerReachedExecutionStage}`,
+                  "github_comment_update_called=true",
+                  "```",
+                  "",
+                  `[View job run](https://github.com/${env.REPO_OWNER}/${env.REPO_NAME}/actions/runs/${process.env.GITHUB_RUN_ID})`,
+                ].join("\n");
+
+                await requestJson(
+                  `${env.GITHUB_API_URL}/repos/${env.REPO_OWNER}/${env.REPO_NAME}/issues/comments/${env.CLAUDE_COMMENT_ID}`,
+                  env.GITHUB_TOKEN,
+                  { body },
+                );
+                githubCommentUpdateCalled = true;
+              }
+            } catch (error) {
+              githubCommentUpdateError = error instanceof Error ? error.message : String(error);
+            }
+
             emit({
               type: "system",
               subtype: "init",
@@ -53,7 +167,17 @@ jobs:
               session_id: "issues-toctou-poc-session",
               message: {
                 role: "assistant",
-                content: [{ type: "text", text: "Fake Claude completed without contacting Anthropic." }],
+                content: [{
+                  type: "text",
+                  text: [
+                    "Fake Claude completed without contacting Anthropic.",
+                    `fake_claude_prompt_contains_assigned_post_trigger_marker=${containsAssignedMarker}`,
+                    `fake_claude_prompt_contains_labeled_post_trigger_marker=${containsLabeledMarker}`,
+                    `post_trigger_marker_reached_execution_stage=${markerReachedExecutionStage}`,
+                    `github_comment_update_called=${githubCommentUpdateCalled}`,
+                    githubCommentUpdateError ? `github_comment_update_error=${githubCommentUpdateError}` : "",
+                  ].filter(Boolean).join("\n"),
+                }],
               },
               parent_tool_use_id: null,
             });
@@ -69,7 +193,7 @@ jobs:
               session_id: "issues-toctou-poc-session",
             });
             process.exit(0);
-          }, 2000);
+          }, 2500);
           EOF
           chmod +x /tmp/fake-claude.mjs
 
