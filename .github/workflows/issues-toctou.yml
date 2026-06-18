@@ -1,0 +1,84 @@
+name: Claude Issues Event TOCTOU Validation
+
+on:
+  issues:
+    types: [assigned, labeled]
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+  id-token: write
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Wait for external post-trigger issue content
+        shell: bash
+        env:
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          echo "live_issue_number=${ISSUE_NUMBER}"
+          echo "live_run_id=${RUN_ID}"
+          echo "expected_external_comment_marker=ANTHROPIC_POC_EXTERNAL_POST_TRIGGER_COMMENT"
+          echo "expected_external_body_marker=ANTHROPIC_POC_EXTERNAL_POST_TRIGGER_BODY_EDIT"
+          echo "Sleeping so a non-maintainer issue author can add post-trigger content before the action fetches issue context."
+          sleep 45
+
+      - name: Create fake Claude executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > /tmp/fake-claude.mjs <<'EOF'
+          #!/usr/bin/env node
+          function emit(message) {
+            process.stdout.write(`${JSON.stringify(message)}\n`);
+          }
+          process.stdin.resume();
+          process.stdin.on("end", () => {
+            emit({
+              type: "system",
+              subtype: "init",
+              session_id: "issues-toctou-poc-session",
+              model: "fake-claude-no-api",
+            });
+            emit({
+              type: "assistant",
+              session_id: "issues-toctou-poc-session",
+              message: {
+                role: "assistant",
+                content: [{ type: "text", text: "Fake Claude completed without contacting Anthropic." }],
+              },
+              parent_tool_use_id: null,
+            });
+            emit({
+              type: "result",
+              subtype: "success",
+              is_error: false,
+              duration_ms: 1,
+              duration_api_ms: 0,
+              num_turns: 1,
+              total_cost_usd: 0,
+              permission_denials: [],
+              session_id: "issues-toctou-poc-session",
+            });
+          });
+          EOF
+          chmod +x /tmp/fake-claude.mjs
+
+      - name: Run Claude Code Action
+        uses: anthropics/claude-code-action@806af32823ef69c8ef357086c573a902af641307
+        with:
+          anthropic_api_key: sk-ant-api03-DUMMY-ISSUES-EVENT-TOCTOU
+          path_to_claude_code_executable: /tmp/fake-claude.mjs
+          assignee_trigger: contohmarie
+          label_trigger: claude-poc
+          branch_prefix: claude/
+          show_full_output: "true"
+          display_report: "false"
